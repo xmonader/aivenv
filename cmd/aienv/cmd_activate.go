@@ -11,6 +11,25 @@ import (
 	"github.com/xmonader/aienv/internal/shim"
 )
 
+// detectShell returns "fish", "bash", or "zsh" based on flags and environment.
+func detectShell() string {
+	for _, arg := range os.Args[2:] {
+		switch arg {
+		case "--fish":
+			return "fish"
+		case "--bash":
+			return "bash"
+		case "--zsh":
+			return "zsh"
+		}
+	}
+	shell := os.Getenv("SHELL")
+	if strings.HasSuffix(shell, "/fish") {
+		return "fish"
+	}
+	return "bash"
+}
+
 func cmdActivate() {
 	dir, _ := os.Getwd()
 	aienvBin, _ := os.Executable()
@@ -58,6 +77,101 @@ func cmdActivate() {
 		configSources += " + .aienvrc"
 	}
 
+	shell := detectShell()
+	if shell == "fish" {
+		fmt.Print(generateFishActivation(aienvDir, aienvBin, sessionDir, dir, shimDir, proj.Type, tools, cfg, configSources, llmStatus))
+	} else {
+		fmt.Print(generateBashActivation(aienvDir, aienvBin, sessionDir, dir, shimDir, proj.Type, tools, cfg, configSources, llmStatus))
+	}
+}
+
+func generateFishActivation(aienvDir, aienvBin, sessionDir, dir, shimDir, projType string, tools []detect.ToolInfo, cfg config.Config, configSources, llmStatus string) string {
+	var b strings.Builder
+
+	b.WriteString("# aienv activation script for fish — eval with: ./aienv activate | source\n")
+	fmt.Fprintf(&b, `set -g _AIENV_OLD_PATH $PATH
+set -g _AIENV_DIR "%s"
+set -g _AIENV_BIN "%s"
+set -gx AIENV_ACTIVE 1
+set -gx AIENV_SESSION_DIR "%s"
+set -gx AIENV_PROJECT_DIR "%s"
+set -gx AIENV_PROJECT_TYPE "%s"
+set -gx PATH "%s" $PATH
+`, aienvDir, aienvBin, sessionDir, dir, projType, shimDir)
+
+	fmt.Fprintf(&b, "\nmkdir -p \"%s\"\n", sessionDir)
+
+	// cd hook
+	cdHook := ""
+	if cfg.CdBriefing {
+		cdHook = `; and "$_AIENV_BIN" briefing (pwd) 2>/dev/null`
+	}
+	fmt.Fprintf(&b, `
+function _aienv_cd --wraps cd
+    builtin cd $argv%s
+end
+`, cdHook)
+
+	// Helper functions
+	fmt.Fprintf(&b, `
+function aienv-exec
+    if test (count $argv) -eq 0
+        echo "usage: aienv-exec <command> [args...]" >&2
+        return 1
+    end
+    set -l cmd $argv[1]
+    set -e argv[1]
+    set -l tmpout (mktemp)
+    set -l real_cmd (begin; set -lx PATH $_AIENV_OLD_PATH; command -v $cmd 2>/dev/null; or echo $cmd; end)
+    $real_cmd $argv >$tmpout 2>&1
+    set -l ec $status
+    set -lx AIENV_EXIT_CODE $ec
+    "$_AIENV_BIN" compress --command="$cmd $argv" --exit-code=$ec <$tmpout
+    rm -f $tmpout
+    return $ec
+end
+abbr -a aie aienv-exec
+
+function aienv-squeeze
+    set -l label (test (count $argv) -gt 0; and echo $argv[1]; or echo stdin)
+    "$_AIENV_BIN" compress --command="$label" --exit-code=0 </dev/stdin
+end
+abbr -a ais aienv-squeeze
+`)
+
+	// Deactivate
+	b.WriteString(`
+function deactivate
+    set -gx PATH $_AIENV_OLD_PATH
+    set -e AIENV_ACTIVE
+    set -e AIENV_SESSION_DIR
+    set -e AIENV_PROJECT_DIR
+    set -e AIENV_PROJECT_TYPE
+    set -e _AIENV_OLD_PATH
+    set -e _AIENV_DIR
+    set -e _AIENV_BIN
+    functions -e _aienv_cd
+    functions -e aienv-exec
+    functions -e aienv-squeeze
+    functions -e deactivate
+    abbr -e aie
+    abbr -e ais
+end
+`)
+
+	// Activation messages
+	fmt.Fprintf(&b, `
+echo "aienv: %s project detected" >&2
+echo "aienv: shimming %d commands" >&2
+echo "aienv: config: %s" >&2
+echo "aienv: LLM squeeze: %s" >&2
+echo "aienv: ready" >&2
+`, projType, len(tools), configSources, llmStatus)
+
+	return b.String()
+}
+
+func generateBashActivation(aienvDir, aienvBin, sessionDir, dir, shimDir, projType string, tools []detect.ToolInfo, cfg config.Config, configSources, llmStatus string) string {
 	cdHook := ` && "$_AIENV_BIN" briefing "$(pwd)" 2>/dev/null`
 	if !cfg.CdBriefing {
 		cdHook = ""
@@ -76,7 +190,7 @@ export AIENV_SESSION_DIR="%s"
 export AIENV_PROJECT_DIR="%s"
 export AIENV_PROJECT_TYPE="%s"
 export PATH="%s:$PATH"
-`, aienvDir, aienvBin, sessionDir, dir, proj.Type, shimDir)
+`, aienvDir, aienvBin, sessionDir, dir, projType, shimDir)
 
 	fmt.Fprintf(&b, "\nmkdir -p \"%s\"\n", sessionDir)
 
@@ -168,7 +282,7 @@ echo "aienv: shimming %d commands" >&2
 echo "aienv: config: %s" >&2
 echo "aienv: LLM squeeze: %s" >&2
 echo "aienv: ready" >&2
-`, proj.Type, len(tools), configSources, llmStatus)
+`, projType, len(tools), configSources, llmStatus)
 
-	fmt.Print(b.String())
+	return b.String()
 }
